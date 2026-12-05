@@ -309,13 +309,19 @@ def _draft_llm(prompt):
         raise RuntimeError(err or (r.stderr or r.stdout).strip()[:300] or "empty reply") from None
 
 
+def is_auth_error(e):
+    low = str(e).lower()
+    return "oauth" in low or "authenticate" in low or "/login" in low
+
+
 def explain_error(e):
     """Say what went wrong and what to do about it."""
     t = str(e)
     low = t.lower()
-    if "oauth" in low or "authenticate" in low or "/login" in low:
+    if is_auth_error(e):
         return ("Couldn't draft the commit message: the Claude command-line login has expired.\n"
-                "Fix: open a terminal, run  claude  and type  /login , then press refresh here.")
+                "Fix: click the LOG IN button below, type  /login  in the terminal that opens, "
+                "then close it.")
     if isinstance(e, subprocess.TimeoutExpired):
         return "Couldn't draft the commit message: Claude took too long. Press refresh to try again."
     if isinstance(e, FileNotFoundError):
@@ -375,6 +381,8 @@ class Group(Gtk.Box):
                 s, m = draft(self.repo_box.repo, self.repo_box.name, paths, self.notes)
             except Exception as e:  # noqa: BLE001
                 s, m = explain_error(e), ""
+                if is_auth_error(e):
+                    self.repo_box.app.auth_expired = True
             GLib.idle_add(self.set_draft, s, m)
         threading.Thread(target=work, daemon=True).start()
 
@@ -553,6 +561,7 @@ class App(Gtk.Window):
         self.boxes = []
         self.busy = False
         self.pending = 0  # drafts being generated
+        self.auth_expired = False  # a draft failed on the Claude login; the big button logs in
         self.armed = False  # push pre-marked while drafting
         self.sig = None
         self.checking = False
@@ -670,6 +679,7 @@ class App(Gtk.Window):
 
     def scan(self, keep_status=False):
         self.armed = False
+        self.auth_expired = False
         self.btn.set_sensitive(False)
         self.btn.set_label("Scanning…")
         while Gtk.events_pending():  # paint the label before the blocking fetch
@@ -716,6 +726,11 @@ class App(Gtk.Window):
             self.btn.set_label("PUSH IT after drafting: armed  (click to cancel)" if self.armed
                                else "Drafting…  click to PUSH IT as soon as it's done")
             return
+        if self.auth_expired:
+            self.armed = False
+            self.btn.set_sensitive(True)
+            self.btn.set_label("LOG IN TO CLAUDE  (login expired)")
+            return
         n = sum(1 for b in self.boxes if b.ready())
         if self.armed:
             self.armed = False
@@ -725,7 +740,29 @@ class App(Gtk.Window):
         self.btn.set_sensitive(n > 0)
         self.btn.set_label(f"PUSH IT  ({n} repo{'s' if n != 1 else ''})" if n else "Nothing to push")
 
+    def on_login(self):
+        """Open `claude` in a terminal so /login can be run; rescan (re-draft) once it is closed."""
+        self.busy = True
+        self.btn.set_sensitive(False)
+        self.btn.set_label("Waiting for the login terminal to close…")
+
+        def work():
+            try:
+                subprocess.run(["xfce4-terminal", "--disable-server", "-T", "Claude login",
+                                "-x", CLAUDE], cwd=ROOT)
+            except OSError:
+                pass
+            GLib.idle_add(self.login_done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def login_done(self):
+        self.busy = False
+        self.scan()
+
     def on_push(self, *_):
+        if self.auth_expired and not self.pending:
+            self.on_login()
+            return
         if self.pending:  # pre-mark: the push happens once the drafts are in; click again to undo
             self.armed = not self.armed
             self.refresh_buttons()
