@@ -9,8 +9,11 @@ directory, so the project memory is available to it too.
 Only the files you leave ticked are committed (by name); other sessions' work stays untouched.
 The second tab promotes origin/main into stable with a "Promote main to stable" merge commit (never forced).
 Never pushes anything but main, except for that explicit stable button.
+--push-now (the launcher's "Push now, no questions asked" action) commits and pushes everything without opening the
+window, showing its progress in the bottom right corner.
 """
 import datetime
+import fcntl
 import glob
 import hashlib
 import json
@@ -331,6 +334,17 @@ def explain_error(e):
     return f"Couldn't draft the commit message: {t}\nPress refresh to try again."
 
 
+def commit_files(repo, paths, message):
+    # `git add` on an already-staged deletion fails with "pathspec did not match"
+    present = [p for p in paths if os.path.lexists(os.path.join(repo, p))]
+    if present:
+        git(repo, "add", "--", *present, check=True)
+    gone = [p for p in paths if p not in present]
+    if gone:
+        git(repo, "rm", "--cached", "--ignore-unmatch", "-q", "--", *gone, check=True)
+    git(repo, "commit", "-m", f"{message}\n\n{TRAILER}", "--only", "--", *paths, check=True)
+
+
 # ---- GUI -------------------------------------------------------------------------------------
 
 class Group(Gtk.Box):
@@ -396,17 +410,7 @@ class Group(Gtk.Box):
         return bool(self.selected()) and bool(self.message())
 
     def commit(self):
-        paths = self.selected()
-        repo = self.repo_box.repo
-        # `git add` on an already-staged deletion fails with "pathspec did not match"
-        present = [p for p in paths if os.path.lexists(os.path.join(repo, p))]
-        if present:
-            git(repo, "add", "--", *present, check=True)
-        gone = [p for p in paths if p not in present]
-        if gone:
-            git(repo, "rm", "--cached", "--ignore-unmatch", "-q", "--", *gone, check=True)
-        git(self.repo_box.repo, "commit", "-m", f"{self.message()}\n\n{TRAILER}", "--only", "--",
-            *paths, check=True)
+        commit_files(self.repo_box.repo, self.selected(), self.message())
 
 
 class RepoBox(Gtk.Frame):
@@ -788,7 +792,123 @@ class App(Gtk.Window):
         self.status.set_text("  |  ".join(lines))
 
 
+# ---- push now: no window, only a status popup --------------------------------------------------
+
+def push_now(report):
+    """What PUSH IT does with everything ticked. report(line) shows progress; returns
+    (result lines, all went well). Never touches stable."""
+    results, ok = [], True
+    for name in REPOS:
+        repo = os.path.join(ROOT, name)
+        if not os.path.isdir(os.path.join(repo, ".git")):
+            continue
+        try:
+            report(f"{name}: checking…")
+            git(repo, "fetch", "--quiet")
+            files, ahead = changed_files(repo), unpushed(repo)
+            if not files and not ahead:
+                continue
+            branch = git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+            if branch != "main":
+                results.append(f"{name}: skipped, on branch {branch}, not main")
+                ok = False
+                continue
+            commits, failed = 0, None
+            for _label, _sid, gfiles, notes in group_files(repo, name, files):
+                paths = [p for _, p in gfiles]
+                report(f"{name}: drafting commit message ({len(paths)} file{'s' if len(paths) != 1 else ''})…")
+                try:
+                    _, message = draft(repo, name, paths, notes)
+                except Exception as e:  # noqa: BLE001
+                    failed = explain_error(e).splitlines()[0]
+                    continue
+                if not message:
+                    failed = "empty commit message"
+                    continue
+                commit_files(repo, paths, message)
+                commits += 1
+            if commits or unpushed(repo):
+                report(f"{name}: pushing…")
+                git(repo, "push", "origin", "main", check=True)
+                results.append(f"{name}: pushed ({commits} new commit{'s' if commits != 1 else ''})")
+            if failed:
+                results.append(f"{name}: not everything committed. {failed}")
+                ok = False
+        except Exception as e:  # noqa: BLE001
+            results.append(f"{name}: FAILED: {e}")
+            ok = False
+    return results or ["Nothing to push."], ok
+
+
+class StatusPopup(Gtk.Window):
+    """Small window in the bottom right corner that never takes the focus. Click to close;
+    it closes by itself after success and stays after a problem."""
+
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.POPUP)
+        self.finished = False
+        ev = Gtk.EventBox()
+        ev.connect("button-press-event", self.on_click)
+        frame = Gtk.Frame()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin=12)
+        self.title = Gtk.Label(xalign=0, use_markup=True)
+        self.text = Gtk.Label(xalign=0, wrap=True, max_width_chars=48, width_chars=48)
+        box.pack_start(self.title, False, False, 0)
+        box.pack_start(self.text, False, False, 0)
+        frame.add(box)
+        ev.add(frame)
+        self.add(ev)
+        self.connect("size-allocate", self.place)
+        self.set_title_text("Push it")
+        self.show_all()
+
+    def set_title_text(self, t):
+        self.title.set_markup(f"<b>{GLib.markup_escape_text(t)}</b>")
+
+    def place(self, *_):
+        d = Gdk.Display.get_default()
+        a = (d.get_primary_monitor() or d.get_monitor(0)).get_workarea()
+        # gopanel reserves its strip, so the work area already ends above it
+        w, h = self.get_size()
+        self.move(a.x + a.width - w - 8, a.y + a.height - h - 8)
+
+    def update(self, line):
+        self.text.set_text(line)
+        self.resize(1, 1)  # shrink again after a longer text
+
+    def finish(self, lines, ok):
+        self.finished = True
+        self.set_title_text("Push it: done" if ok else "Push it: problem (click to close)")
+        self.update("\n".join(lines))
+        if ok:
+            GLib.timeout_add_seconds(8, Gtk.main_quit)
+
+    def on_click(self, *_):
+        if self.finished:  # closing mid-push would kill git half way
+            Gtk.main_quit()
+        return True
+
+
+def run_push_now():
+    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+    lock = open(os.path.join(os.path.dirname(CACHE), "push-now.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return  # already running, its popup is on screen
+    pop = StatusPopup()
+
+    def work():
+        lines, ok = push_now(lambda t: GLib.idle_add(pop.update, t))
+        GLib.idle_add(pop.finish, lines, ok)
+    threading.Thread(target=work, daemon=True).start()
+    Gtk.main()
+
+
 if __name__ == "__main__":
+    if "--push-now" in sys.argv[1:]:
+        run_push_now()
+        sys.exit()
     w = App()
     w.connect("destroy", Gtk.main_quit)
     w.show_all()
