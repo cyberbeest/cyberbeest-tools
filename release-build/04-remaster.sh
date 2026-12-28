@@ -114,6 +114,9 @@ else
 	fi
 fi
 
+echo "--- Removing the remaster's work files in the guest (frees host space for the copy) ---"
+rb_ga_exec "$VM_NAME" "rm -rf --one-file-system /root/live-stick-remaster && fstrim -a" 1200 >/dev/null
+
 echo "--- Reinstalling openssh-server (guest-agent) purely to pull the finished ISO out -- timing-safe, see comment above ---"
 rb_ga_exec "$VM_NAME" "apt-get -o DPkg::Lock::Timeout=60 install -y openssh-server" 300 >/dev/null
 # rb_ga_exec has no stdin-piping support (guest-exec's own input-data field
@@ -127,6 +130,12 @@ IP="$(rb_wait_for_ip "$VM_NAME")"
 
 echo "--- Pulling the resulting ISO back to $OUT_ISO ---"
 rb_scp_from "$IP" "/home/$BUILD_USER/cyberbeest-live-remastered-amd64.iso" "$OUT_ISO"
+
+# A truncated copy must not cost us the guest it came from: check before discarding it.
+xorriso -abort_on SORRY -return_with SORRY 32 -indev "$OUT_ISO" -toc >/dev/null 2>&1 || {
+	echo "FAILED: $OUT_ISO is incomplete or damaged -- leaving $VM_NAME and its disk in place." >&2
+	exit 1
+}
 
 echo "--- Shutting down and discarding the provisioned VM disk ---"
 rb_shutdown_and_wait "$VM_NAME"

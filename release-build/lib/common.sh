@@ -147,7 +147,8 @@ rb_ssh() {
 # so it happens only after the artifact being extracted already exists).
 rb_ga_cmd() {
 	local vm="$1" json="$2"
-	virsh qemu-agent-command "$vm" "$json"
+	# virsh's default 5s is too short for a guest busy compressing the live image.
+	virsh qemu-agent-command --timeout 60 "$vm" "$json"
 }
 
 rb_ga_ping() {

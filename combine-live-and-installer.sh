@@ -176,13 +176,17 @@ sed -i '1i desktop-image-scale-method: "padding"' "$WORK/theme.txt"
 
 echo "Adding the 'Scan this computer for malware' entry (default, first, no timeout)..."
 python3 - "$WORK" <<'PY'
-import re, sys
+import os, re, sys
 work = sys.argv[1]
 
 # Every live entry gets live-config.username=cyberbeest. Without it live-config sets LightDM's
 # autologin to a user "user" it cannot create (UID 1000 is already the image's cyberbeest), and
 # the desktop boot lands on the login screen asking for a password (2026-11-03).
 USER_PARAM = "live-config.username=cyberbeest"
+# live-config rewrites locale, keyboard and timezone at every live boot (to en_US/us/UTC unless
+# told otherwise), so a German stick has to say so on the command line too.
+if os.environ.get("STICK_LOCALE") == "de":
+    USER_PARAM += " locales=de_DE.UTF-8 keyboard-layouts=de timezone=Europe/Berlin"
 def with_user(text, keyword):
     return re.sub(rf"^(\s*{keyword}\s+.*\bboot=live\b.*)$",
                   lambda mm: mm.group(1) if USER_PARAM in mm.group(1) else mm.group(1) + " " + USER_PARAM,
@@ -197,7 +201,7 @@ if not first.startswith("label "):
 scan = re.sub(r"^label .*", "label scan", first, count=1, flags=re.M)
 scan = re.sub(r"^\s*menu label .*", "\tmenu label ^Scan this computer for malware", scan, count=1, flags=re.M)
 scan = re.sub(r"^\s*menu default\s*$", "", scan, flags=re.M)
-scan = re.sub(r"^(\s*append .*)$", r"\1 cyberbeest-scan live-config.username=cyberbeest", scan, count=1, flags=re.M)
+scan = re.sub(r"^(\s*append .*)$", r"\1 cyberbeest-scan " + USER_PARAM, scan, count=1, flags=re.M)
 if "cyberbeest-scan" not in scan:
     sys.exit("isolinux live.cfg: no append line to extend")
 scan += "\n\tmenu default"
@@ -211,7 +215,7 @@ if not m:
     sys.exit("grub.cfg: no menuentry block found")
 entry = m.group(0)
 entry = re.sub(r"^menuentry [^\n]*\{", "menuentry 'Scan this computer for malware' --id cyberbeest-scan {", entry, count=1)
-entry = re.sub(r"^(\s*linux\s+.*)$", r"\1 cyberbeest-scan live-config.username=cyberbeest", entry, count=1, flags=re.M)
+entry = re.sub(r"^(\s*linux\s+.*)$", r"\1 cyberbeest-scan " + USER_PARAM, entry, count=1, flags=re.M)
 if "cyberbeest-scan" not in entry.split("\n", 1)[1]:
     sys.exit("grub.cfg: no linux line to extend")
 open(f"{work}/grub.cfg", "w").write(with_user(grub[:m.start()] + entry + grub[m.start():], "linux"))

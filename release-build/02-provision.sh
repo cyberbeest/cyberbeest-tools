@@ -104,22 +104,18 @@ echo "--- Cloning provisioning ($PROVISIONING_BRANCH) into the guest ---"
 rb_ssh "$IP" "rm -rf ~/provisioning && git clone --branch '$PROVISIONING_BRANCH' --depth 1 '$PROVISIONING_REPO' ~/provisioning"
 
 echo "--- Writing .provisioning-profile.env (locale=$LOCALE_CODE) ---"
-# PROVISIONING_VM_IMAGE=no: skips script 56 (sandbox-VM download+register)
-# entirely. Registering it here would need to boot a VM inside this
-# already-nested build VM, which reliably fails (cgroup-delegation issue,
-# unresolved) -- see cyberbeest_release_build_pipeline memory. The donor
-# VM stays a follow-up; this run just gets the base product up to date.
-rb_ssh "$IP" "cat > ~/provisioning/.provisioning-profile.env" <<-EOF
-	PROVISIONING_PROFILE=1
-	PROVISIONING_COUNTRY=$COUNTRY
-	PROVISIONING_LANG=$LANG_CHOICE
-	PROVISIONING_LOCALE=$LOCALE
-	PROVISIONING_KEYBOARD=$KEYBOARD
-	PROVISIONING_MENU_KEY_REMAP=no
-	PROVISIONING_TIMEZONE=$TIMEZONE
-	PROVISIONING_TOUCHPAD_TUNING=no
-	PROVISIONING_VM_IMAGE=no
-EOF
+# Passed as an argument, not on stdin: rb_ssh gives ssh </dev/null, so the former heredoc
+# arrived as an empty file and every "de" image was built in English (found 2026-12-28).
+# No PROVISIONING_VM_IMAGE=no: it never took effect for that reason, and the shipped
+# sticks carry the sandbox VM.
+PROFILE="$(printf '%s\n' PROVISIONING_PROFILE=1 "PROVISIONING_COUNTRY=$COUNTRY" \
+	"PROVISIONING_LANG=$LANG_CHOICE" "PROVISIONING_LOCALE=$LOCALE" "PROVISIONING_KEYBOARD=$KEYBOARD" \
+	PROVISIONING_MENU_KEY_REMAP=no "PROVISIONING_TIMEZONE=$TIMEZONE" PROVISIONING_TOUCHPAD_TUNING=no)"
+rb_ssh "$IP" "printf '%s\n' '$PROFILE' > ~/provisioning/.provisioning-profile.env"
+rb_ssh "$IP" "grep -qx 'PROVISIONING_LOCALE=$LOCALE' ~/provisioning/.provisioning-profile.env" || {
+	echo "FAILED: the provisioning profile did not reach the guest." >&2
+	exit 1
+}
 
 # A stick is for real hardware: the VM-aware scripts must not mistake the build guest for
 # the product's environment (see 56-cyberbeest-sandbox-vm-kvm.sh, 72-welcome-screen.sh).
