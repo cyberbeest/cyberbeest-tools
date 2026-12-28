@@ -41,9 +41,9 @@ choose() { # question minimum suggestion; result in $RET
 	done
 }
 
-choose "cyberbeest/disk-$lang" 8 "$(word)-$(word)-$(word)"
+choose "cyberbeest/disk-$lang" 4 "$(word)-$(word)-$(word)"
 disk=$RET
-choose "cyberbeest/login-$lang" 5 "$(word)-$(word)"
+choose "cyberbeest/login-$lang" 4 "$(word)-$(word)"
 login=$RET
 
 for q in partman-crypto/passphrase partman-crypto/passphrase-again; do
